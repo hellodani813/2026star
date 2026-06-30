@@ -6,6 +6,7 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from pypdf import PdfReader
 
 
 REQUIRED_COLUMNS = ["번호", "성명", "학년", "세부능력 및 특기사항"]
@@ -56,6 +57,14 @@ DEFAULT_RULES: dict[str, dict[str, Any]] = {
     },
 }
 
+PDF_CAUTION_CANDIDATES = [
+    "최고", "완벽", "천재", "영재", "전교", "등수", "1등", "꼴찌", "서열",
+    "부모", "아버지", "어머니", "엄마", "아빠", "가정형편", "경제적",
+    "종교", "정치", "정당", "장애", "질병", "진단", "치료", "상담", "우울",
+    "개인정보", "주민등록번호", "전화번호", "주소", "논문", "소논문", "외부대회",
+    "교외상", "공인어학", "인증시험", "봉사시간", "사교육", "학원",
+]
+
 
 @dataclass
 class CheckResult:
@@ -83,17 +92,61 @@ def build_column_mapping(columns: list[str]) -> dict[str, str]:
     return mapping
 
 
-def load_rule_profile(year: str, uploaded_rules: Any) -> dict[str, Any]:
-    rules = DEFAULT_RULES.get(year, DEFAULT_RULES["2026"]).copy()
-    if uploaded_rules is None:
-        return rules
-    try:
-        custom_rules = json.load(uploaded_rules)
-    except json.JSONDecodeError as exc:
-        st.warning(f"규칙 파일을 읽지 못했습니다. 기본 규칙을 사용합니다. ({exc})")
-        return rules
-    rules.update(custom_rules)
+def extract_pdf_text(uploaded_pdf: Any) -> tuple[str, int]:
+    reader = PdfReader(io.BytesIO(uploaded_pdf.getvalue()))
+    page_texts = []
+    for page in reader.pages:
+        page_texts.append(page.extract_text() or "")
+    return "\n".join(page_texts), len(reader.pages)
+
+
+def find_rule_number(pdf_text: str, label_patterns: list[str], unit_pattern: str, default_value: int) -> int:
+    normalized = re.sub(r"\s+", " ", pdf_text)
+    candidates: list[int] = []
+    for label in label_patterns:
+        pattern = rf"{label}.{{0,120}}?(\d{{3,5}})\s*{unit_pattern}"
+        candidates.extend(int(match) for match in re.findall(pattern, normalized))
+    if not candidates:
+        return default_value
+    sensible = [value for value in candidates if 100 <= value <= 9000]
+    return sensible[0] if sensible else default_value
+
+
+def derive_rules_from_pdf(base_rules: dict[str, Any], pdf_text: str) -> dict[str, Any]:
+    rules = base_rules.copy()
+    rules["max_chars"] = find_rule_number(
+        pdf_text,
+        ["세부능력.?및.?특기사항", "세특", "과목별.?세부능력"],
+        "자",
+        int(base_rules.get("max_chars", 1500)),
+    )
+    rules["max_bytes"] = find_rule_number(
+        pdf_text,
+        ["세부능력.?및.?특기사항", "세특", "과목별.?세부능력"],
+        "(?:byte|바이트)",
+        int(base_rules.get("max_bytes", 4500)),
+    )
+
+    base_words = [str(word).strip() for word in base_rules.get("caution_words", []) if str(word).strip()]
+    pdf_words = [word for word in PDF_CAUTION_CANDIDATES if word in pdf_text]
+    rules["caution_words"] = sorted(set(base_words + pdf_words), key=lambda word: (len(word), word))
+    rules["_pdf_detected_words"] = pdf_words
     return rules
+
+
+def load_rule_profile(year: str, uploaded_pdf: Any) -> tuple[dict[str, Any], str, int]:
+    rules = DEFAULT_RULES.get(year, DEFAULT_RULES["2026"]).copy()
+    if uploaded_pdf is None:
+        return rules, "", 0
+    try:
+        pdf_text, page_count = extract_pdf_text(uploaded_pdf)
+    except Exception as exc:
+        st.warning(f"PDF 파일을 읽지 못했습니다. 기본 규칙을 사용합니다. ({exc})")
+        return rules, "", 0
+    if not pdf_text.strip():
+        st.warning("PDF에서 텍스트를 추출하지 못했습니다. 스캔 이미지 PDF라면 OCR 처리가 필요합니다.")
+        return rules, "", page_count
+    return derive_rules_from_pdf(rules, pdf_text), pdf_text, page_count
 
 
 def clean_text(text: Any) -> str:
@@ -182,8 +235,17 @@ def main() -> None:
     with st.sidebar:
         st.header("점검 기준")
         year = st.selectbox("적용 연도", sorted(DEFAULT_RULES.keys(), reverse=True))
-        uploaded_rules = st.file_uploader("사용자 규칙 JSON", type=["json"])
-        rules = load_rule_profile(year, uploaded_rules)
+        uploaded_rule_pdf = st.file_uploader("기재요령 PDF", type=["pdf"])
+        rules, pdf_text, page_count = load_rule_profile(year, uploaded_rule_pdf)
+
+        if uploaded_rule_pdf is not None:
+            st.success(f"PDF {page_count}쪽을 읽었습니다.")
+            detected_words = rules.get("_pdf_detected_words", [])
+            if detected_words:
+                st.caption("PDF에서 확인한 주의 표현: " + ", ".join(detected_words[:12]))
+            with st.expander("PDF 추출 텍스트 미리보기"):
+                st.text_area("추출 텍스트", value=pdf_text[:4000], height=220, disabled=True)
+
         max_chars = st.number_input("최대 글자 수", min_value=100, max_value=3000, value=int(rules["max_chars"]))
         max_bytes = st.number_input("최대 바이트 수", min_value=300, max_value=9000, value=int(rules["max_bytes"]))
         caution_text = st.text_area("주의 표현", value=", ".join(rules.get("caution_words", [])), height=140)
@@ -194,8 +256,9 @@ def main() -> None:
     uploaded_file = st.file_uploader("점검할 엑셀 파일 업로드", type=["xlsx", "xls"])
     if uploaded_file is None:
         st.info("엑셀 파일을 올리면 점검 결과가 이곳에 표시됩니다.")
-        with st.expander("사용자 규칙 JSON 예시"):
-            st.code(json.dumps({"max_chars": 1500, "max_bytes": 4500, "caution_words": ["최고", "등수", "개인정보"], "replace_map": {"최고": "우수한"}}, ensure_ascii=False, indent=2), language="json")
+        with st.expander("PDF 규칙 적용 방식"):
+            st.write("학교생활기록부 기재요령 PDF를 사이드바에 올리면 텍스트를 추출해 세특 관련 글자 수, 바이트 수, 주의 표현 후보를 점검 기준에 반영합니다.")
+            st.write("스캔본처럼 글자가 이미지로만 들어 있는 PDF는 먼저 OCR 처리한 뒤 업로드해야 합니다.")
         return
 
     try:
